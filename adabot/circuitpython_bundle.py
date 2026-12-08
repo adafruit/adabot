@@ -30,33 +30,27 @@ BUNDLES = ["Adafruit_CircuitPython_Bundle", "CircuitPython_Community_Bundle"]
 CONTRIBUTOR_CACHE = {}
 
 
+# A git credential helper, run by git as a shell command. git expands
+# $ADABOT_GITHUB_ACCESS_TOKEN only when it runs the helper.
+PUSH_CREDENTIAL_HELPER = (
+    "!f() { echo username=x-access-token; "
+    'echo "password=$ADABOT_GITHUB_ACCESS_TOKEN"; }; f'
+)
+
+
 def fetch_bundle(bundle, bundle_path):
     """Clones `bundle` to `bundle_path`"""
     if not os.path.isdir(bundle_path):
         os.makedirs(bundle_path, exist_ok=True)
-        if "GITHUB_WORKSPACE" in os.environ:
-            git_url = (
-                "https://"
-                + os.environ["ADABOT_GITHUB_ACCESS_TOKEN"]
-                + "@github.com/adafruit/"
-            )
-            git.clone(
-                "-o",
-                "adafruit",
-                git_url + bundle + ".git",
-                bundle_path,
-                _out=sys.stdout,
-                _err=sys.stderr,
-            )
-        else:
-            git.clone(
-                "-o",
-                "adafruit",
-                "https://github.com/adafruit/" + bundle + ".git",
-                bundle_path,
-                _out=sys.stdout,
-                _err=sys.stderr,
-            )
+        # Clone without credentials. push_updates() supplies them when needed.
+        git.clone(
+            "-o",
+            "adafruit",
+            "https://github.com/adafruit/" + bundle + ".git",
+            bundle_path,
+            _out=sys.stdout,
+            _err=sys.stderr,
+        )
     working_directory = os.getcwd()
     os.chdir(bundle_path)
     git.pull()
@@ -374,7 +368,19 @@ def push_updates(bundle_path):
     """Push bundle updates to the remote."""
     working_directory = os.path.abspath(os.getcwd())
     os.chdir(bundle_path)
-    git.push()
+    if "GITHUB_WORKSPACE" in os.environ:
+        # On GitHub Actions, push as adabot. The helper reads the token from
+        # the environment when git asks for it, so the token is never stored
+        # in the clone or passed on a command line.
+        git(
+            "-c",
+            "credential.helper=",  # Ignore any other configured helpers.
+            "-c",
+            "credential.helper=" + PUSH_CREDENTIAL_HELPER,
+            "push",
+        )
+    else:
+        git.push()
     os.chdir(working_directory)
 
 
