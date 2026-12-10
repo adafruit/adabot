@@ -1,0 +1,463 @@
+# SPDX-FileCopyrightText: 2026 Mikey Sklar for Adafruit Industries
+#
+# SPDX-License-Identifier: MIT
+
+"""Check new and changed Adafruit PCB designs for open nets with KiCad DRC.
+
+Looks at public ``adafruit`` repos with "PCB" in the name for pushes to the default
+branch in the last ``--since`` hours that add or change an Eagle ``.brd`` or KiCad
+``.kicad_pcb`` file.
+Each changed board is imported with ``kicad-cli`` (Eagle boards are converted first),
+checked with DRC, and filtered down to the kind of fault that breaks real boards:
+an unconnected signal or power net where the same net also has a dangling track or
+via. That is a track that stops short of the pad it should reach.
+
+Each board with findings gets one issue in its own repo, tagging the reviewers. A
+fingerprint hidden in the issue body keeps the same finding from being reported twice,
+including after the issue is closed.
+
+Boards that were published before this check existed are never looked at: only
+pushes inside the time window are read. The window is longer than the time between
+runs because GitHub can list a push event a few hours late.
+
+    python -m adabot.pcb_drc [--since HOURS] [--repo NAME] [--dry-run]
+
+Needs ``kicad-cli`` (KiCad 10) on the PATH and ``ADABOT_GITHUB_ACCESS_TOKEN`` set to
+a token that can open issues on adafruit repos.
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import logging
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+
+import requests
+
+from adabot import github_requests as gh_reqs
+
+BOARD_EXT = (".brd", ".kicad_pcb")
+GROUND_NETS = {"GND", "AGND", "DGND", "GNDA", "GNDD", "PGND"}
+DANGLING = ("track_dangling", "via_dangling")
+REVIEWERS = ("ladyada", "mikeysklar")
+MARKER = "adabot-pcb-drc"
+RAW_URL = "https://raw.githubusercontent.com/adafruit/{repo}/{sha}/{path}"
+TIMEOUT = 60
+
+logger = logging.getLogger(__name__)
+
+
+def net_of(description):
+    """Return the net name in a KiCad item description, e.g. ``Track [3.3V] on F.Cu``."""
+    match = re.search(r"\[(.*?)\]", description)
+    return match.group(1) if match else ""
+
+
+def find_open_nets(report):
+    """Return the findings worth reporting from one KiCad DRC JSON report.
+
+    A finding is an ``unconnected_items`` entry on a signal or power net (not ground
+    only) where some item on the same net is also flagged ``track_dangling`` or
+    ``via_dangling``. Each finding is a dict with ``net`` and ``items`` (the KiCad
+    item dicts) and ``also`` (the dangling checks that matched). Entries on the same
+    net are merged into one finding, so each net is reported once.
+    """
+    dangling = {}
+    for violation in report.get("violations", []):
+        if violation.get("type") in DANGLING:
+            for item in violation.get("items", []):
+                dangling.setdefault(net_of(item["description"]), set()).add(
+                    violation["type"]
+                )
+    findings = {}
+    for entry in report.get("unconnected_items", []):
+        nets = {net_of(item["description"]) for item in entry.get("items", [])}
+        if not nets or nets <= GROUND_NETS:
+            continue
+        also = set().union(*(dangling.get(net, set()) for net in nets))
+        if not also:
+            continue
+        name = ", ".join(sorted(nets))
+        finding = findings.setdefault(name, {"net": name, "items": [], "also": []})
+        finding["items"] += entry["items"]
+        finding["also"] = sorted(also.union(finding["also"]))
+    return list(findings.values())
+
+
+def fingerprint(repo, path, net):
+    """Stable id for one finding, hidden in the issue body to avoid repeats."""
+    return hashlib.sha1(f"{repo}|{path}|{net}".encode()).hexdigest()[:12]
+
+
+def _get_json(url, **params):
+    response = gh_reqs.get(url, params=params)
+    if not response.ok:
+        logger.error("GET %s failed: %s", url, response.status_code)
+        return None
+    return response.json()
+
+
+def changed_repos(since):
+    """Public adafruit repos with PCB in the name that were pushed since ``since``.
+
+    Returns ``{name: default_branch}``.
+    """
+    query = f"org:adafruit PCB in:name is:public pushed:>={since:%Y-%m-%dT%H:%M:%SZ}"
+    repos, page = {}, 1
+    while True:
+        result = _get_json("/search/repositories", q=query, per_page=100, page=page)
+        if not result:
+            break
+        for repo in result.get("items", []):
+            if not repo["archived"]:
+                repos[repo["name"]] = repo["default_branch"]
+        if len(result.get("items", [])) < 100:
+            break
+        page += 1
+    return repos
+
+
+def _boards_in_tree(repo, branch):
+    """All board files on ``branch`` and the commit they were read at."""
+    commit = _get_json(f"/repos/adafruit/{repo}/commits/{branch}")
+    if not commit:
+        return {}
+    tree = _get_json(f"/repos/adafruit/{repo}/git/trees/{commit['sha']}", recursive=1)
+    return {
+        entry["path"]: commit["sha"]
+        for entry in (tree or {}).get("tree", [])
+        if entry["type"] == "blob" and entry["path"].lower().endswith(BOARD_EXT)
+    }
+
+
+def _boards_in_push(repo, before, head):
+    """Board files a push added, changed or removed (removed map to None)."""
+    diff = _get_json(f"/repos/adafruit/{repo}/compare/{before}...{head}")
+    boards = {}
+    for changed in (diff or {}).get("files", []):
+        path = changed["filename"]
+        if path.lower().endswith(BOARD_EXT):
+            boards[path] = None if changed["status"] == "removed" else head
+    return boards
+
+
+def changed_boards(repo, branch, since):
+    """Board files added or changed on ``branch`` of ``repo`` by pushes since ``since``.
+
+    Uses the repo's push events, which carry the push time, so a commit made days
+    before it was pushed is still caught. A new repo has no push event for its first
+    push, only a create event; then every board in it counts as new.
+
+    Returns ``{path: sha}`` with the newest pushed commit for each board file.
+    Deleted boards are left out.
+    """
+    stamp = f"{since:%Y-%m-%dT%H:%M:%SZ}"
+    events = []
+    for page in (1, 2, 3):  # the API keeps at most 300 events
+        batch = _get_json(f"/repos/adafruit/{repo}/events", per_page=100, page=page)
+        events += [e for e in batch or [] if e["created_at"] >= stamp]
+        if not batch or len(batch) < 100 or batch[-1]["created_at"] < stamp:
+            break
+    boards = {}
+    for event in reversed(events):  # oldest first, so the newest push wins
+        payload = event.get("payload", {})
+        if event["type"] == "CreateEvent" and (
+            payload.get("ref_type") == "repository"
+            or (payload.get("ref_type") == "branch" and payload.get("ref") == branch)
+        ):
+            boards.update(_boards_in_tree(repo, branch))
+        elif (
+            event["type"] == "PushEvent"
+            and payload.get("ref") == f"refs/heads/{branch}"
+        ):
+            before, head = payload.get("before"), payload.get("head")
+            if not head:
+                continue
+            if not before or set(before) == {"0"}:
+                boards.update(_boards_in_tree(repo, branch))
+            else:
+                boards.update(_boards_in_push(repo, before, head))
+    return {path: sha for path, sha in boards.items() if sha}
+
+
+def _download(repo, sha, path, dest):
+    url = RAW_URL.format(repo=repo, sha=sha, path=urllib.parse.quote(path))
+    response = requests.get(url, timeout=TIMEOUT)
+    if not response.ok:
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(response.content)
+    return True
+
+
+def run_drc(repo, sha, path, work):
+    """Fetch one board at ``sha``, convert it if it is Eagle, and run KiCad DRC.
+
+    Returns the DRC report as a dict, or None with a logged reason if the board
+    could not be checked.
+    """
+    src = work / "src" / path
+    if not _download(repo, sha, path, src):
+        logger.error("%s: could not download %s", repo, path)
+        return None
+    head = src.read_bytes()[:200]
+    if path.lower().endswith(".brd"):
+        if not head.lstrip().startswith(b"<?xml"):
+            logger.warning("%s: %s is not an Eagle XML board", repo, path)
+            return None
+        pcb = work / "kicad" / (pathlib.Path(path).stem + ".kicad_pcb")
+        pcb.parent.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            [
+                "kicad-cli",
+                "pcb",
+                "import",
+                "--format",
+                "eagle",
+                str(src),
+                "-o",
+                str(pcb),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        if result.returncode or not pcb.exists():
+            logger.error(
+                "%s: import of %s failed: %s", repo, path, result.stderr[-200:]
+            )
+            return None
+        # Eagle layers with no KiCad match land on UNDEFINED, which kicad-cli then
+        # refuses to load. So far they have only held graphics.
+        text = pcb.read_text(errors="replace")
+        if '(layer "UNDEFINED")' in text:
+            pcb.write_text(text.replace('(layer "UNDEFINED")', '(layer "Cmts.User")'))
+    else:
+        pcb = src
+        # The project and custom rules files carry the board's DRC settings.
+        stem = path[: -len(".kicad_pcb")]
+        for ext in (".kicad_pro", ".kicad_dru"):
+            _download(repo, sha, stem + ext, work / "src" / (stem + ext))
+
+    out = work / "drc.json"
+    subprocess.run(
+        [
+            "kicad-cli",
+            "pcb",
+            "drc",
+            "--refill-zones",
+            "--severity-error",
+            "--severity-warning",
+            "--format",
+            "json",
+            "-o",
+            str(out),
+            str(pcb),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    if not out.exists():
+        logger.error("%s: DRC of %s produced no report", repo, path)
+        return None
+    return json.loads(out.read_text())
+
+
+def _describe(item, eagle):
+    """Short item text with its location, in Eagle coordinates for Eagle boards.
+
+    The Eagle import keeps x and flips y, so Eagle (x, y) is KiCad (x, -y).
+    """
+    text = re.sub(r", length [\d.]+ mm", "", item["description"])
+    x, y = item["pos"]["x"], item["pos"]["y"]
+    if eagle:
+        y = -y
+    return f"{text} at ({x:.2f}, {y:.2f})"
+
+
+def issue_text(repo, path, sha, findings):
+    """Title and body of the issue for one board's findings."""
+    nets = ", ".join(f["net"] for f in findings)
+    title = f"Possible open net: {nets} ({pathlib.PurePosixPath(path).name})"
+    eagle = path.lower().endswith(".brd")
+    rows = [
+        f"| {f['net']} | {_describe(f['items'][0], eagle)} | "
+        f"{_describe(f['items'][-1], eagle)} | unconnected_items, {', '.join(f['also'])} |"
+        for f in findings
+    ]
+    units = "Eagle" if eagle else "KiCad"
+    mentions = " ".join(f"@{name}" for name in REVIEWERS)
+    lines = [
+        f"{mentions} adabot's KiCad DRC check found a track that may not reach its "
+        "pad. Please review.",
+        "",
+        "| net | from | to | DRC |",
+        "|---|---|---|---|",
+        *rows,
+        "",
+        f"Board: `{path}` at {sha[:7]}. Locations are {units} coordinates in mm.",
+    ]
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    if run_id:
+        server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+        lines.append(
+            f"Run: {server}/{os.environ.get('GITHUB_REPOSITORY', 'adafruit/adabot')}"
+            f"/actions/runs/{run_id}"
+        )
+    lines += [
+        "",
+        "If this is intended, close this issue. The same finding will not be "
+        "reported again.",
+        "",
+        *(f"<!-- {MARKER}: {fingerprint(repo, path, f['net'])} -->" for f in findings),
+    ]
+    return title, "\n".join(lines)
+
+
+def reported_fingerprints(repo):
+    """Return the fingerprints in every issue of ``repo``, open or closed.
+
+    Returns None if any page of the issue list could not be read, so that a finding
+    is not filed again just because its earlier issue was not seen.
+    """
+    seen, page = set(), 1
+    while True:
+        issues = _get_json(
+            f"/repos/adafruit/{repo}/issues", state="all", per_page=100, page=page
+        )
+        if issues is None:
+            return None
+        for issue in issues:
+            seen.update(
+                re.findall(MARKER + r": ([0-9a-f]{12})", issue.get("body") or "")
+            )
+        if len(issues) < 100:
+            break
+        page += 1
+    return seen
+
+
+def _check_board(repo, sha, path):
+    """Return the findings for one board, or an empty list if it could not be checked.
+
+    A board that hangs KiCad or returns bad JSON is logged and skipped, so it does
+    not stop the other boards.
+    """
+    logger.info("%s: checking %s at %s", repo, path, sha[:7])
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            report = run_drc(repo, sha, path, pathlib.Path(tmp))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        logger.error("%s: could not check %s: %s", repo, path, error)
+        return []
+    return find_open_nets(report) if report else []
+
+
+def check_repo(repo, branch, since, dry_run):
+    """Check every changed board in one repo and report new findings.
+
+    Returns the number of issues opened (or printed, in a dry run).
+    """
+    boards = changed_boards(repo, branch, since)
+    if not boards:
+        return 0
+    seen = None
+    opened = 0
+    for path, sha in sorted(boards.items()):
+        findings = _check_board(repo, sha, path)
+        if not findings:
+            continue
+        if seen is None:
+            seen = reported_fingerprints(repo)
+            if seen is None:
+                logger.error("%s: could not read existing issues, not reporting", repo)
+                return opened
+        findings = [
+            f for f in findings if fingerprint(repo, path, f["net"]) not in seen
+        ]
+        if not findings:
+            logger.info("%s: %s findings already reported", repo, path)
+            continue
+        title, body = issue_text(repo, path, sha, findings)
+        if dry_run:
+            print(f"--- would open in adafruit/{repo}: {title}\n{body}\n")
+            opened += 1
+            continue
+        response = gh_reqs.post(
+            f"/repos/adafruit/{repo}/issues", json={"title": title, "body": body}
+        )
+        if response.ok:
+            logger.info("%s: opened %s", repo, response.json().get("html_url"))
+            opened += 1
+        else:
+            logger.error("%s: could not open issue: %s", repo, response.status_code)
+    return opened
+
+
+class _ErrorCount(logging.Handler):
+    """The count of messages logged at error level or above during a run."""
+
+    def __init__(self):
+        super().__init__(logging.ERROR)
+        self.count = 0
+
+    def emit(self, record):
+        self.count += 1
+
+
+def main(argv=None):
+    """Command line entry point."""
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument(
+        "--since",
+        type=float,
+        default=48,
+        help="look back this many hours of pushes (default 48)",
+    )
+    parser.add_argument("--repo", help="check only this repo, e.g. Adafruit-Foo-PCB")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="print issues instead of opening them"
+    )
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    errors = _ErrorCount()
+    logging.getLogger().addHandler(errors)
+
+    since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+        hours=args.since
+    )
+    if args.repo:
+        info = _get_json(f"/repos/adafruit/{args.repo}")
+        if not info:
+            return 1
+        repos = {args.repo: info["default_branch"]}
+    else:
+        repos = changed_repos(since)
+    logger.info(
+        "%d repos pushed since %s", len(repos), since.isoformat(timespec="minutes")
+    )
+    opened = 0
+    for repo, branch in repos.items():
+        try:
+            opened += check_repo(repo, branch, since, args.dry_run)
+        except RuntimeError as error:  # github_requests raises this on network errors
+            logger.error("%s: %s", repo, error)
+    logger.info("%d issues %s", opened, "to open" if args.dry_run else "opened")
+    if errors.count:
+        logger.info("%d problems logged above, failing the run", errors.count)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -197,6 +197,25 @@ These are the steps for that process:
 
 6. Run ``git submodule foreach 'python -m adabot.circuitpython_library_release'``
 
+Checking New PCB Designs
+========================
+``adabot/pcb_drc.py`` checks board files added or changed by pushes to public
+Adafruit PCB repos (repos with "PCB" in the name) for open nets. It runs KiCad DRC
+on each one, importing Eagle ``.brd`` files first, and keeps only unconnected signal
+or power nets where the same net also has a dangling track or via: a track that stops
+short of its pad. Each board with a finding gets one issue in its own repo, tagging
+the reviewers. A finding is never reported twice, even after its issue is closed.
+
+The ``PCB DRC`` workflow runs it daily in the ``kicad/kicad`` container, looking back
+48 hours of pushes. Run it from the Actions tab to check a longer window or one repo;
+manual runs default to a dry run that prints the issues instead of opening them.
+
+To run it locally you need ``kicad-cli`` from KiCad 10 on your PATH:
+
+.. code-block:: shell
+
+    python -m adabot.pcb_drc --repo Adafruit-Fruit-Jam-Touch-Deck-PCB --since 720 --dry-run
+
 
 
 Contributing

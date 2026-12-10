@@ -1,0 +1,298 @@
+# SPDX-FileCopyrightText: 2026 Mikey Sklar for Adafruit Industries
+#
+# SPDX-License-Identifier: MIT
+
+"""Unit tests for 'adabot/pcb_drc.py'
+
+The reports are cut down from real KiCad 10 DRC output on published Adafruit boards.
+"""
+
+import pytest  # pylint: disable=unused-import
+
+from adabot import pcb_drc
+
+
+def _item(description, x=0.0, y=0.0):
+    return {"description": description, "pos": {"x": x, "y": y}}
+
+
+def _unconnected(*items):
+    return {"type": "unconnected_items", "items": list(items)}
+
+
+def _violation(kind, *items):
+    return {"type": kind, "items": list(items)}
+
+
+# BMP585 rev B: the 3.3V track stops short. Confirmed on hardware.
+BMP585 = {
+    "unconnected_items": [
+        _unconnected(
+            _item("Pad 2 [GND] of SJ1 on B.Cu", 17.78, -7.11),
+            _item("Pad 1 [GND] of CONN3 on F.Cu", 20.22, -7.39),
+        ),
+        _unconnected(
+            _item("Track [3.3V] on F.Cu, length 2.5010 mm", 15.75, -14.73),
+            _item("Track [3.3V] on F.Cu, length 1.1040 mm", 12.45, -14.73),
+        ),
+    ],
+    "violations": [
+        _violation(
+            "track_dangling",
+            _item("Track [3.3V] on F.Cu, length 1.1040 mm", 12.45, -14.73),
+        ),
+        _violation("silk_overlap", _item("Segment on F.Silkscreen")),
+    ],
+}
+
+# Fruit Jam Touch Deck rev B: button vias with no bottom track to the header.
+TOUCH_DECK = {
+    "unconnected_items": [
+        _unconnected(
+            _item("Track [BUTTON_43] on F.Cu, length 2.8737 mm", 50.8, -14.097),
+            _item("Pad 22 [BUTTON_43] of J1 on B.Cu", 36.5125, -11.684),
+        ),
+    ],
+    "violations": [
+        _violation(
+            "via_dangling", _item("Via [BUTTON_43] on F.Cu - B.Cu", 50.8, -14.61)
+        ),
+        _violation("via_dangling", _item("Via [3.3V] on F.Cu - B.Cu", 26.35, -9.53)),
+    ],
+}
+
+# DotStar 2020 8x8: VDD pour pieces on the board edge, nothing dangling. Noise.
+DOTSTAR = {
+    "unconnected_items": [
+        _unconnected(
+            _item("Zone [VDD] on F.Cu, priority 6", 25.5, 0.1),
+            _item("Zone [VDD] on F.Cu, priority 6", 25.5, 0.1),
+        ),
+    ],
+    "violations": [],
+}
+
+
+def test_net_of():
+    """Net names come from the brackets in an item description."""
+    assert pcb_drc.net_of("Track [3.3V] on F.Cu, length 2.5010 mm") == "3.3V"
+    assert pcb_drc.net_of("Pad 22 [BUTTON_43] of J1 on B.Cu") == "BUTTON_43"
+    assert pcb_drc.net_of("Segment on F.Silkscreen") == ""
+
+
+def test_keeps_track_that_stops_short():
+    """An open signal net with a dangling track is kept; the ground-only one is not."""
+    findings = pcb_drc.find_open_nets(BMP585)
+    assert [f["net"] for f in findings] == ["3.3V"]
+    assert findings[0]["also"] == ["track_dangling"]
+
+
+def test_keeps_dangling_via():
+    """An open signal net with a dangling via on the same net is kept."""
+    findings = pcb_drc.find_open_nets(TOUCH_DECK)
+    assert [f["net"] for f in findings] == ["BUTTON_43"]
+    assert findings[0]["also"] == ["via_dangling"]
+
+
+def test_drops_open_net_without_dangling_copper():
+    """An open net with nothing dangling on it is import noise."""
+    assert not pcb_drc.find_open_nets(DOTSTAR)
+
+
+def test_same_net_reported_once():
+    """Two open entries on the same net make one finding, not two."""
+    report = {
+        "unconnected_items": BMP585["unconnected_items"]
+        + [
+            _unconnected(
+                _item("Pad 1 [3.3V] of U1 on F.Cu", 10.0, -10.0),
+                _item("Track [3.3V] on F.Cu, length 1.1040 mm", 12.45, -14.73),
+            )
+        ],
+        "violations": BMP585["violations"],
+    }
+    findings = pcb_drc.find_open_nets(report)
+    assert [f["net"] for f in findings] == ["3.3V"]
+    assert len(findings[0]["items"]) == 4
+
+
+def test_drops_empty_report():
+    """A clean report has no findings."""
+    assert not pcb_drc.find_open_nets({"unconnected_items": [], "violations": []})
+
+
+def test_fingerprint_is_stable():
+    """The fingerprint depends only on repo, path and net."""
+    first = pcb_drc.fingerprint("Repo-PCB", "board.brd", "3.3V")
+    assert first == pcb_drc.fingerprint("Repo-PCB", "board.brd", "3.3V")
+    assert first != pcb_drc.fingerprint("Repo-PCB", "board.brd", "VBUS")
+    assert len(first) == 12
+
+
+def test_issue_text(monkeypatch):
+    """The issue tags the reviewers, uses Eagle coordinates and hides the fingerprint."""
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    findings = pcb_drc.find_open_nets(BMP585)
+    title, body = pcb_drc.issue_text(
+        "Repo-PCB", "board rev B.brd", "6ce79de0", findings
+    )
+    assert title == "Possible open net: 3.3V (board rev B.brd)"
+    assert "@ladyada @mikeysklar" in body
+    assert "Track [3.3V] on F.Cu at (15.75, 14.73)" in body
+    assert "length" not in body
+    assert "Locations are Eagle coordinates in mm." in body
+    assert pcb_drc.fingerprint("Repo-PCB", "board rev B.brd", "3.3V") in body
+
+
+def test_issue_text_kicad_board(monkeypatch):
+    """KiCad boards keep KiCad coordinates."""
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    findings = pcb_drc.find_open_nets(BMP585)
+    _, body = pcb_drc.issue_text("Repo-PCB", "board.kicad_pcb", "6ce79de0", findings)
+    assert "at (15.75, -14.73)" in body
+    assert "Locations are KiCad coordinates in mm." in body
+
+
+def _fake_api(monkeypatch, responses):
+    """Answer pcb_drc's GitHub GETs from a dict of url -> json."""
+
+    def fake_get_json(url, **params):  # pylint: disable=unused-argument
+        if url.endswith("/events") and params.get("page", 1) > 1:
+            return []
+        return responses.get(url)
+
+    monkeypatch.setattr(pcb_drc, "_get_json", fake_get_json)
+
+
+SINCE = pcb_drc.datetime.datetime(2026, 12, 1, tzinfo=pcb_drc.datetime.timezone.utc)
+REPO = "/repos/adafruit/Foo-PCB"
+
+
+def test_changed_boards_from_pushes(monkeypatch):
+    """Pushes to the default branch inside the window count; the newest push wins."""
+    _fake_api(
+        monkeypatch,
+        {
+            f"{REPO}/events": [  # newest first, like the API
+                {
+                    "type": "PushEvent",
+                    "created_at": "2026-12-03T00:00:00Z",
+                    "payload": {"ref": "refs/heads/main", "before": "b2", "head": "c3"},
+                },
+                {
+                    "type": "PushEvent",
+                    "created_at": "2026-12-02T00:00:00Z",
+                    "payload": {"ref": "refs/heads/wip", "before": "x1", "head": "x2"},
+                },
+                {
+                    "type": "PushEvent",
+                    "created_at": "2026-12-02T00:00:00Z",
+                    "payload": {"ref": "refs/heads/main", "before": "a1", "head": "b2"},
+                },
+                {
+                    "type": "PushEvent",
+                    "created_at": "2026-11-20T00:00:00Z",
+                    "payload": {"ref": "refs/heads/main", "before": "z0", "head": "a1"},
+                },
+            ],
+            f"{REPO}/compare/a1...b2": {
+                "files": [
+                    {"filename": "Foo rev A.brd", "status": "added"},
+                    {"filename": "Old.brd", "status": "added"},
+                    {"filename": "README.md", "status": "modified"},
+                ]
+            },
+            f"{REPO}/compare/b2...c3": {
+                "files": [
+                    {"filename": "Foo rev A.brd", "status": "modified"},
+                    {"filename": "Old.brd", "status": "removed"},
+                ]
+            },
+        },
+    )
+    assert pcb_drc.changed_boards("Foo-PCB", "main", SINCE) == {"Foo rev A.brd": "c3"}
+
+
+def test_changed_boards_new_repo(monkeypatch):
+    """A new repo has only a create event; every board in it is new."""
+    _fake_api(
+        monkeypatch,
+        {
+            f"{REPO}/events": [
+                {
+                    "type": "CreateEvent",
+                    "created_at": "2026-12-04T00:00:00Z",
+                    "payload": {"ref": "main", "ref_type": "repository"},
+                },
+            ],
+            f"{REPO}/commits/main": {"sha": "d4"},
+            f"{REPO}/git/trees/d4": {
+                "tree": [
+                    {"path": "Foo.brd", "type": "blob"},
+                    {"path": "Foo.sch", "type": "blob"},
+                    {"path": "kicad/Foo.kicad_pcb", "type": "blob"},
+                ]
+            },
+        },
+    )
+    assert pcb_drc.changed_boards("Foo-PCB", "main", SINCE) == {
+        "Foo.brd": "d4",
+        "kicad/Foo.kicad_pcb": "d4",
+    }
+
+
+def _two_boards(monkeypatch, run_drc):
+    """Make check_repo see two changed boards and run ``run_drc`` on each."""
+    monkeypatch.setattr(
+        pcb_drc,
+        "changed_boards",
+        lambda repo, branch, since: {"a.brd": "a1", "b.brd": "b2"},
+    )
+    monkeypatch.setattr(pcb_drc, "run_drc", run_drc)
+
+
+def test_check_repo_skips_when_issue_list_fails(monkeypatch):
+    """If the existing issues can't be read, nothing is reported."""
+    _two_boards(monkeypatch, lambda repo, sha, path, work: BMP585)
+    monkeypatch.setattr(pcb_drc, "_get_json", lambda url, **params: None)
+    assert pcb_drc.check_repo("Foo-PCB", "main", SINCE, dry_run=True) == 0
+
+
+def test_check_repo_skips_reported_findings(monkeypatch):
+    """A finding whose fingerprint is in an earlier issue is not reported again."""
+    _two_boards(monkeypatch, lambda repo, sha, path, work: BMP585)
+    marker = pcb_drc.fingerprint("Foo-PCB", "a.brd", "3.3V")
+    old_issue = {"body": f"<!-- {pcb_drc.MARKER}: {marker} -->"}
+    monkeypatch.setattr(pcb_drc, "_get_json", lambda url, **params: [old_issue])
+    assert pcb_drc.check_repo("Foo-PCB", "main", SINCE, dry_run=True) == 1
+
+
+def test_check_repo_survives_bad_board(monkeypatch):
+    """A board that times out in KiCad is logged and the next board is still checked."""
+
+    def run_drc(repo, sha, path, work):  # pylint: disable=unused-argument
+        if path == "a.brd":
+            raise pcb_drc.subprocess.TimeoutExpired("kicad-cli", 900)
+        return BMP585
+
+    _two_boards(monkeypatch, run_drc)
+    monkeypatch.setattr(pcb_drc, "_get_json", lambda url, **params: [])
+    assert pcb_drc.check_repo("Foo-PCB", "main", SINCE, dry_run=True) == 1
+
+
+def test_main_fails_when_anything_failed(monkeypatch):
+    """Any error during the run makes the job exit non-zero."""
+    monkeypatch.setattr(pcb_drc, "changed_repos", lambda since: {"Foo-PCB": "main"})
+
+    def check_repo(repo, branch, since, dry_run):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(pcb_drc, "check_repo", check_repo)
+    assert pcb_drc.main(["--dry-run"]) == 1
+
+
+def test_main_passes_when_clean(monkeypatch):
+    """A run with no errors exits zero."""
+    monkeypatch.setattr(pcb_drc, "changed_repos", lambda since: {"Foo-PCB": "main"})
+    monkeypatch.setattr(pcb_drc, "check_repo", lambda *args: 0)
+    assert pcb_drc.main(["--dry-run"]) == 0
