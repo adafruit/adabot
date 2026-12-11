@@ -122,11 +122,16 @@ def test_drops_empty_report():
 
 
 def test_fingerprint_is_stable():
-    """The fingerprint depends only on repo, path and net."""
-    first = pcb_drc.fingerprint("Repo-PCB", "board.brd", "3.3V")
-    assert first == pcb_drc.fingerprint("Repo-PCB", "board.brd", "3.3V")
-    assert first != pcb_drc.fingerprint("Repo-PCB", "board.brd", "VBUS")
+    """The same finding gives the same fingerprint, even with tiny position changes."""
+
+    def finding(x):
+        return {"net": "3.3V", "items": [_item("Track [3.3V]", x, -14.73)]}
+
+    first = pcb_drc.fingerprint("Repo-PCB", "board.brd", finding(15.75))
     assert len(first) == 12
+    assert first == pcb_drc.fingerprint("Repo-PCB", "board.brd", finding(15.7501))
+    assert first != pcb_drc.fingerprint("Repo-PCB", "board.brd", finding(20.0))
+    assert first != pcb_drc.fingerprint("Repo-PCB", "other.brd", finding(15.75))
 
 
 def test_issue_text(monkeypatch):
@@ -142,7 +147,7 @@ def test_issue_text(monkeypatch):
     assert "Track [3.3V] on F.Cu at (15.75, 14.73)" in body
     assert "length" not in body
     assert "Locations are Eagle coordinates in mm." in body
-    assert pcb_drc.fingerprint("Repo-PCB", "board rev B.brd", "3.3V") in body
+    assert pcb_drc.fingerprint("Repo-PCB", "board rev B.brd", findings[0]) in body
 
 
 def test_issue_text_reviewers_from_environment(monkeypatch):
@@ -271,7 +276,7 @@ def test_check_repo_skips_when_issue_list_fails(monkeypatch):
 def test_check_repo_skips_reported_findings(monkeypatch):
     """A finding whose fingerprint is in an earlier issue is not reported again."""
     _two_boards(monkeypatch, lambda repo, sha, path, work: BMP585)
-    marker = pcb_drc.fingerprint("Foo-PCB", "a.brd", "3.3V")
+    marker = pcb_drc.fingerprint("Foo-PCB", "a.brd", pcb_drc.find_open_nets(BMP585)[0])
     old_issue = {"body": f"<!-- {pcb_drc.MARKER}: {marker} -->"}
     monkeypatch.setattr(pcb_drc, "_get_json", lambda url, **params: [old_issue])
     assert pcb_drc.check_repo("Foo-PCB", "main", SINCE, dry_run=True) == 1

@@ -91,9 +91,17 @@ def find_open_nets(report):
     return list(findings.values())
 
 
-def fingerprint(repo, path, net):
-    """Stable id for one finding, hidden in the issue body to avoid repeats."""
-    return hashlib.sha1(f"{repo}|{path}|{net}".encode()).hexdigest()[:12]
+def fingerprint(repo, path, finding):
+    """Return a stable id for one finding, hidden in the issue body to avoid repeats.
+
+    The id covers the net and where its items are, rounded to 0.1 mm, so a new gap on
+    a net that was reported before still gets its own issue.
+    """
+    places = sorted(
+        f"{item['pos']['x']:.1f},{item['pos']['y']:.1f}" for item in finding["items"]
+    )
+    key = "|".join([repo, path, finding["net"], *places])
+    return hashlib.sha1(key.encode()).hexdigest()[:12]
 
 
 def _get_json(url, **params):
@@ -320,7 +328,7 @@ def issue_text(repo, path, sha, findings):
         "If this is intended, close this issue. The same finding will not be "
         "reported again.",
         "",
-        *(f"<!-- {MARKER}: {fingerprint(repo, path, f['net'])} -->" for f in findings),
+        *(f"<!-- {MARKER}: {fingerprint(repo, path, f)} -->" for f in findings),
     ]
     return title, "\n".join(lines)
 
@@ -383,9 +391,7 @@ def check_repo(repo, branch, since, dry_run):
             if seen is None:
                 logger.error("%s: could not read existing issues, not reporting", repo)
                 return opened
-        findings = [
-            f for f in findings if fingerprint(repo, path, f["net"]) not in seen
-        ]
+        findings = [f for f in findings if fingerprint(repo, path, f) not in seen]
         if not findings:
             logger.info("%s: %s findings already reported", repo, path)
             continue
