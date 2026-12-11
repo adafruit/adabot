@@ -7,6 +7,8 @@
 The reports are cut down from real KiCad 10 DRC output on published Adafruit boards.
 """
 
+import types
+
 import pytest  # pylint: disable=unused-import
 
 from adabot import pcb_drc
@@ -78,6 +80,8 @@ def test_net_of():
     assert pcb_drc.net_of("Track [3.3V] on F.Cu, length 2.5010 mm") == "3.3V"
     assert pcb_drc.net_of("Pad 22 [BUTTON_43] of J1 on B.Cu") == "BUTTON_43"
     assert pcb_drc.net_of("Segment on F.Silkscreen") == ""
+    assert pcb_drc.net_of("Track [D[0]] on F.Cu, length 1.0 mm") == "D[0]"
+    assert pcb_drc.net_of("Pad 3 [A[7]] of U1 on F.Cu") == "A[7]"
 
 
 def test_keeps_track_that_stops_short():
@@ -234,11 +238,23 @@ def test_changed_boards_from_pushes(monkeypatch):
                 "files": [
                     {"filename": "Foo rev A.brd", "status": "modified"},
                     {"filename": "Old.brd", "status": "removed"},
+                    {
+                        "filename": "Bar rev B.brd",
+                        "previous_filename": "Bar.brd",
+                        "status": "renamed",
+                    },
                 ]
+            },
+            # Outside the window: its board must not be checked.
+            f"{REPO}/compare/z0...a1": {
+                "files": [{"filename": "Before.brd", "status": "added"}]
             },
         },
     )
-    assert pcb_drc.changed_boards("Foo-PCB", "main", SINCE) == {"Foo rev A.brd": "c3"}
+    assert pcb_drc.changed_boards("Foo-PCB", "main", SINCE) == {
+        "Foo rev A.brd": "c3",
+        "Bar rev B.brd": "c3",
+    }
 
 
 def test_changed_boards_new_repo(monkeypatch):
@@ -267,6 +283,56 @@ def test_changed_boards_new_repo(monkeypatch):
         "Foo.brd": "d4",
         "kicad/Foo.kicad_pcb": "d4",
     }
+
+
+def test_changed_boards_reads_tree_once(monkeypatch):
+    """A new repo's create events and first push read the file tree only once."""
+    reads = []
+
+    def boards_in_tree(repo, branch):
+        reads.append((repo, branch))
+        return {"Foo.brd": "d4"}
+
+    _fake_api(
+        monkeypatch,
+        {
+            f"{REPO}/events": [
+                {
+                    "type": "PushEvent",
+                    "created_at": "2026-12-04T00:02:00Z",
+                    "payload": {
+                        "ref": "refs/heads/main",
+                        "before": "0" * 40,
+                        "head": "d4",
+                    },
+                },
+                {
+                    "type": "CreateEvent",
+                    "created_at": "2026-12-04T00:01:00Z",
+                    "payload": {"ref": "main", "ref_type": "branch"},
+                },
+                {
+                    "type": "CreateEvent",
+                    "created_at": "2026-12-04T00:00:00Z",
+                    "payload": {"ref": None, "ref_type": "repository"},
+                },
+            ],
+        },
+    )
+    monkeypatch.setattr(pcb_drc, "_boards_in_tree", boards_in_tree)
+    assert pcb_drc.changed_boards("Foo-PCB", "main", SINCE) == {"Foo.brd": "d4"}
+    assert reads == [("Foo-PCB", "main")]
+
+
+def test_changed_boards_empty_repo(monkeypatch):
+    """A repo created with nothing pushed yet has no boards and is not an error."""
+
+    empty = types.SimpleNamespace(status_code=409, ok=False)
+    monkeypatch.setattr(pcb_drc.gh_reqs, "get", lambda url, params=None: empty)
+    assert (
+        pcb_drc._boards_in_tree("Foo-PCB", "main")  # pylint: disable=protected-access
+        == {}
+    )
 
 
 def test_changed_boards_made_public(monkeypatch):

@@ -51,8 +51,8 @@ DEFAULT_REVIEWERS = "ladyada mikeysklar"
 DEFAULT_HOURS = 48
 MARKER = "adabot-pcb-drc"
 RAW_URL = "https://raw.githubusercontent.com/adafruit/{repo}/{sha}/{path}"
-TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-DOWNLOAD_TIMEOUT = 60
+IMPORT_TIMEOUT = 300
+DRC_TIMEOUT = 900
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +68,13 @@ class Finding:
 
 def net_of(description):
     """Return the net name in a KiCad item description, e.g. ``Track [3.3V] on F.Cu``."""
-    match = re.search(r"\[(.*?)\]", description)
+    match = re.search(r"\[(.*)\] (?:on|of) ", description)
     return match.group(1) if match else ""
+
+
+def is_board(path):
+    """Return True if ``path`` is an Eagle or KiCad board file."""
+    return path.lower().endswith(BOARD_EXTENSIONS)
 
 
 def is_eagle(path):
@@ -113,14 +118,25 @@ def fingerprint(repo, path, finding):
     return hashlib.sha1(key.encode()).hexdigest()[:12]
 
 
+def _github_time(moment):
+    """Return ``moment`` in the time format GitHub uses in searches and events."""
+    return f"{moment:%Y-%m-%dT%H:%M:%SZ}"
+
+
 def _repo_api(repo, endpoint=""):
     """Return the GitHub API path for an adafruit repo, or for one of its endpoints."""
     return f"/repos/adafruit/{repo}{endpoint}"
 
 
 def _get_json(url, **params):
-    """Return the JSON of a GitHub API GET, or None after logging a failure."""
+    """Return the JSON of a GitHub API GET, or None after logging a failure.
+
+    A repo with nothing pushed yet answers 409; that is not a failure.
+    """
     response = gh_reqs.get(url, params=params)
+    if response.status_code == 409:
+        logger.info("GET %s: repo is empty", url)
+        return None
     if not response.ok:
         logger.error("GET %s failed: %s", url, response.status_code)
         return None
@@ -133,7 +149,7 @@ def changed_repos(since):
     The result maps each repo name to its default branch. Archived repos and repos
     with issues turned off are left out.
     """
-    query = f"org:adafruit PCB in:name is:public pushed:>={since:{TIME_FORMAT}}"
+    query = f"org:adafruit PCB in:name is:public pushed:>={_github_time(since)}"
     repos, page = {}, 1
     while True:
         result = _get_json("/search/repositories", q=query, per_page=100, page=page)
@@ -157,11 +173,12 @@ def _boards_in_tree(repo, branch):
     commit = _get_json(_repo_api(repo, f"/commits/{branch}"))
     if not commit:
         return {}
-    tree = _get_json(_repo_api(repo, f"/git/trees/{commit['sha']}"), recursive=1)
+    sha = commit["sha"]
+    tree = _get_json(_repo_api(repo, f"/git/trees/{sha}"), recursive=1)
     return {
-        entry["path"]: commit["sha"]
+        entry["path"]: sha
         for entry in (tree or {}).get("tree", [])
-        if entry["type"] == "blob" and entry["path"].lower().endswith(BOARD_EXTENSIONS)
+        if entry["type"] == "blob" and is_board(entry["path"])
     }
 
 
@@ -169,12 +186,15 @@ def _boards_in_push(repo, before, head):
     """Return the board files a push added or changed, and the ones it removed.
 
     The added or changed files are mapped to ``head``; the removed ones are a set.
+    A renamed board counts as its old path removed and its new path added.
     """
     diff = _get_json(_repo_api(repo, f"/compare/{before}...{head}"))
     changed, removed = {}, set()
     for file in (diff or {}).get("files", []):
+        if file["status"] == "renamed" and is_board(file["previous_filename"]):
+            removed.add(file["previous_filename"])
         path = file["filename"]
-        if not path.lower().endswith(BOARD_EXTENSIONS):
+        if not is_board(path):
             continue
         if file["status"] == "removed":
             removed.add(path)
@@ -185,7 +205,7 @@ def _boards_in_push(repo, before, head):
 
 def _recent_events(repo, since):
     """Return the events of ``repo`` since ``since``, oldest first."""
-    stamp = f"{since:{TIME_FORMAT}}"
+    stamp = _github_time(since)
     events = []
     for page in (1, 2, 3):  # the API keeps at most 300 events
         batch = _get_json(_repo_api(repo, "/events"), per_page=100, page=page)
@@ -195,48 +215,57 @@ def _recent_events(repo, since):
     return list(reversed(events))
 
 
+def _starts_branch(event, branch):
+    """Return True if ``event`` creates the repo or ``branch``, or makes it public.
+
+    Any of these means every board on the branch is new to this check.
+    """
+    payload = event.get("payload", {})
+    if event["type"] == "PublicEvent":
+        return True
+    if event["type"] == "CreateEvent":
+        return payload.get("ref_type") == "repository" or (
+            payload.get("ref_type") == "branch" and payload.get("ref") == branch
+        )
+    if event["type"] == "PushEvent" and payload.get("ref") == f"refs/heads/{branch}":
+        before = payload.get("before")
+        return not before or set(before) == {"0"}
+    return False
+
+
 def changed_boards(repo, branch, since):
     """Return the board files added or changed on ``branch`` by pushes since ``since``.
 
     This uses the repo's push events, which carry the push time, so a commit made days
     before it was pushed is still caught. A new repo has no push event for its first
     push, only a create event, and pushes made while a repo was private are not
-    listed once it is public. For a create event or a public event, every board in
-    the repo counts as new.
+    listed once it is public. After either of those, every board on the branch as it
+    is now counts as new.
 
     The result maps each board path to the newest pushed commit that has it. Deleted
     boards are left out.
     """
+    events = _recent_events(repo, since)
+    if any(_starts_branch(event, branch) for event in events):
+        return _boards_in_tree(repo, branch)
     boards = {}
-    for event in _recent_events(repo, since):
+    for event in events:
         payload = event.get("payload", {})
-        created = event["type"] == "CreateEvent" and (
-            payload.get("ref_type") == "repository"
-            or (payload.get("ref_type") == "branch" and payload.get("ref") == branch)
-        )
-        if created or event["type"] == "PublicEvent":
-            boards.update(_boards_in_tree(repo, branch))
-        elif (
-            event["type"] == "PushEvent"
-            and payload.get("ref") == f"refs/heads/{branch}"
-        ):
-            before, head = payload.get("before"), payload.get("head")
-            if not head:
-                continue
-            if not before or set(before) == {"0"}:
-                boards.update(_boards_in_tree(repo, branch))
-            else:
-                changed, removed = _boards_in_push(repo, before, head)
-                boards.update(changed)
-                for path in removed:
-                    boards.pop(path, None)
+        if event["type"] != "PushEvent" or payload.get("ref") != f"refs/heads/{branch}":
+            continue
+        if not payload.get("head"):
+            continue
+        changed, removed = _boards_in_push(repo, payload["before"], payload["head"])
+        boards.update(changed)
+        for path in removed:
+            boards.pop(path, None)
     return boards
 
 
 def _download(repo, sha, path, destination):
     """Save one file of ``repo`` at ``sha`` to ``destination``; return True on success."""
     url = RAW_URL.format(repo=repo, sha=sha, path=urllib.parse.quote(path))
-    response = requests.get(url, timeout=DOWNLOAD_TIMEOUT)
+    response = requests.get(url, timeout=gh_reqs.TIMEOUT)
     if not response.ok:
         return False
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -273,7 +302,7 @@ def run_drc(repo, sha, path, work):
             ],
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=IMPORT_TIMEOUT,
             check=False,
         )
         if result.returncode or not board.exists():
@@ -310,7 +339,7 @@ def run_drc(repo, sha, path, work):
         ],
         capture_output=True,
         text=True,
-        timeout=900,
+        timeout=DRC_TIMEOUT,
         check=False,
     )
     if not report_file.exists():
