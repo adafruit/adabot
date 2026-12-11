@@ -458,3 +458,83 @@ def test_changed_repos_skips_archived_and_no_issues(monkeypatch):
     }
     monkeypatch.setattr(pcb_drc, "_get_json", lambda url, **params: found)
     assert pcb_drc.changed_repos(SINCE) == {"Foo-PCB": "main"}
+
+
+def _fake_kicad(monkeypatch, board_bytes):
+    """Fake downloads and kicad-cli; return the list of commands and downloads."""
+    calls = {"commands": [], "downloads": []}
+
+    def download(repo, sha, path, destination):  # pylint: disable=unused-argument
+        calls["downloads"].append(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(board_bytes)
+        return True
+
+    def run(command, **kwargs):  # pylint: disable=unused-argument
+        calls["commands"].append(command)
+        output = pcb_drc.pathlib.Path(command[command.index("-o") + 1])
+        if command[2] == "import":
+            output.write_text('(footprint (layer "UNDEFINED"))')
+        else:
+            calls["drc_input"] = pcb_drc.pathlib.Path(command[-1]).read_text()
+            output.write_text('{"unconnected_items": [], "violations": []}')
+        return types.SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(pcb_drc, "_download", download)
+    monkeypatch.setattr(pcb_drc.subprocess, "run", run)
+    return calls
+
+
+def test_run_drc_eagle_board(monkeypatch, tmp_path):
+    """An Eagle board is imported, its UNDEFINED layer moved, then checked."""
+    calls = _fake_kicad(monkeypatch, b'<?xml version="1.0"?><eagle/>')
+    report = pcb_drc.run_drc("Foo-PCB", "a1", "Foo.brd", tmp_path)
+    assert report == {"unconnected_items": [], "violations": []}
+    assert [command[2] for command in calls["commands"]] == ["import", "drc"]
+    assert calls["drc_input"] == '(footprint (layer "Cmts.User"))'
+
+
+def test_run_drc_skips_binary_eagle_board(monkeypatch, tmp_path):
+    """An old binary Eagle board is skipped without running KiCad."""
+    calls = _fake_kicad(monkeypatch, b"\x10\x80binary")
+    assert pcb_drc.run_drc("Foo-PCB", "a1", "Old.brd", tmp_path) is None
+    assert not calls["commands"]
+
+
+def test_run_drc_kicad_board(monkeypatch, tmp_path):
+    """A KiCad board is checked as is, with its project and rules files."""
+    calls = _fake_kicad(monkeypatch, b"(kicad_pcb)")
+    pcb_drc.run_drc("Foo-PCB", "a1", "hw/Foo.kicad_pcb", tmp_path)
+    assert calls["downloads"] == [
+        "hw/Foo.kicad_pcb",
+        "hw/Foo.kicad_pro",
+        "hw/Foo.kicad_dru",
+    ]
+    assert [command[2] for command in calls["commands"]] == ["drc"]
+
+
+def test_check_repo_opens_issue(monkeypatch):
+    """A live run posts one issue per board and counts only the ones that worked."""
+    _two_boards(monkeypatch, lambda repo, sha, path, work: BMP585)
+    monkeypatch.setattr(pcb_drc, "_get_json", lambda url, **params: [])
+    posts = []
+
+    def post(url, json):
+        posts.append((url, json["title"]))
+        worked = len(posts) == 1
+        return types.SimpleNamespace(
+            ok=worked, status_code=201 if worked else 410, json=lambda: {}
+        )
+
+    monkeypatch.setattr(pcb_drc.gh_reqs, "post", post)
+    assert pcb_drc.check_repo("Foo-PCB", "main", SINCE, dry_run=False) == 1
+    assert posts == [
+        ("/repos/adafruit/Foo-PCB/issues", "Possible open net: 3.3V (a.brd)"),
+        ("/repos/adafruit/Foo-PCB/issues", "Possible open net: 3.3V (b.brd)"),
+    ]
+
+
+def test_unreadable_issue_list_is_a_failure(monkeypatch):
+    """An issue page that is not a list counts as unread, so nothing is reported."""
+    monkeypatch.setattr(pcb_drc, "_get_json", lambda url, **params: {})
+    assert pcb_drc.reported_fingerprints("Foo-PCB") is None

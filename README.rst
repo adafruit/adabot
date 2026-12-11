@@ -214,7 +214,8 @@ The ``PCB DRC`` workflow runs it daily in the ``kicad/kicad`` container, looking
 48 hours of pushes. Run it from the Actions tab to check a longer window or one repo;
 manual runs default to a dry run that prints the issues instead of opening them.
 
-To run it locally you need ``kicad-cli`` from KiCad 10 on your PATH:
+To run it locally you need ``kicad-cli`` from KiCad 10 on your PATH, and
+``ADABOT_GITHUB_ACCESS_TOKEN`` set as for the other adabot scripts:
 
 .. code-block:: shell
 

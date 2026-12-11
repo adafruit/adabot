@@ -415,7 +415,7 @@ def reported_fingerprints(repo):
         issues = _get_json(
             _repo_api(repo, "/issues"), state="all", per_page=100, page=page
         )
-        if issues is None:
+        if not isinstance(issues, list):  # a failed or unreadable page
             return None
         for issue in issues:
             seen.update(
