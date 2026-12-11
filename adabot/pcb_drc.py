@@ -130,7 +130,8 @@ def _get_json(url, **params):
 def changed_repos(since):
     """Return the public adafruit PCB repos pushed since ``since``.
 
-    The result maps each repo name to its default branch. Archived repos are left out.
+    The result maps each repo name to its default branch. Archived repos and repos
+    with issues turned off are left out.
     """
     query = f"org:adafruit PCB in:name is:public pushed:>={since:{TIME_FORMAT}}"
     repos, page = {}, 1
@@ -139,8 +140,12 @@ def changed_repos(since):
         if not result:
             break
         for repo in result.get("items", []):
-            if not repo["archived"]:
-                repos[repo["name"]] = repo["default_branch"]
+            if repo["archived"]:
+                continue
+            if not repo["has_issues"]:
+                logger.warning("%s has issues turned off", repo["name"])
+                continue
+            repos[repo["name"]] = repo["default_branch"]
         if len(result.get("items", [])) < 100:
             break
         page += 1
@@ -396,17 +401,17 @@ def reported_fingerprints(repo):
 def _check_board(repo, sha, path):
     """Return the findings for one board, or an empty list if it could not be checked.
 
-    A board that hangs KiCad or returns bad JSON is logged and skipped, so it does
-    not stop the other boards.
+    A board that hangs KiCad or gives a report in an unexpected shape is logged and
+    skipped, so it does not stop the other boards.
     """
     logger.info("%s: checking %s at %s", repo, path, sha[:7])
     try:
         with tempfile.TemporaryDirectory() as temporary_directory:
             report = run_drc(repo, sha, path, pathlib.Path(temporary_directory))
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        logger.error("%s: could not check %s: %s", repo, path, error)
+        return find_open_nets(report) if report else []
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception("%s: could not check %s", repo, path)
         return []
-    return find_open_nets(report) if report else []
 
 
 def check_repo(repo, branch, since, dry_run):
@@ -463,6 +468,34 @@ class _ErrorCount(logging.Handler):
         self.count += 1
 
 
+def _check_all(args):
+    """Check every repo the arguments select and return the number of issues."""
+    since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+        hours=args.since
+    )
+    if args.repo:
+        repo_info = _get_json(_repo_api(args.repo))
+        if not repo_info:
+            return 0
+        if not repo_info["has_issues"]:
+            logger.warning("%s has issues turned off", args.repo)
+            return 0
+        repos = {args.repo: repo_info["default_branch"]}
+    else:
+        repos = changed_repos(since)
+    logger.info(
+        "%d repos pushed since %s", len(repos), since.isoformat(timespec="minutes")
+    )
+    opened = 0
+    for repo, branch in repos.items():
+        # One repo with a network error or an odd API response must not stop the rest.
+        try:
+            opened += check_repo(repo, branch, since, args.dry_run)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("%s: check failed", repo)
+    return opened
+
+
 def main(argv=None):
     """Run the check from the command line and return the exit status."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
@@ -480,26 +513,10 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     errors = _ErrorCount()
     logging.getLogger().addHandler(errors)
-
-    since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
-        hours=args.since
-    )
-    if args.repo:
-        repo_info = _get_json(_repo_api(args.repo))
-        if not repo_info:
-            return 1
-        repos = {args.repo: repo_info["default_branch"]}
-    else:
-        repos = changed_repos(since)
-    logger.info(
-        "%d repos pushed since %s", len(repos), since.isoformat(timespec="minutes")
-    )
-    opened = 0
-    for repo, branch in repos.items():
-        try:
-            opened += check_repo(repo, branch, since, args.dry_run)
-        except RuntimeError as error:  # github_requests raises this on network errors
-            logger.error("%s: %s", repo, error)
+    try:
+        opened = _check_all(args)
+    finally:
+        logging.getLogger().removeHandler(errors)
     logger.info("%d issues %s", opened, "to open" if args.dry_run else "opened")
     if errors.count:
         logger.info("%d problems logged above, failing the run", errors.count)

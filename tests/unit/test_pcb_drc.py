@@ -339,3 +339,56 @@ def test_main_passes_when_clean(monkeypatch):
     monkeypatch.setattr(pcb_drc, "changed_repos", lambda since: {"Foo-PCB": "main"})
     monkeypatch.setattr(pcb_drc, "check_repo", lambda *args: 0)
     assert pcb_drc.main(["--dry-run"]) == 0
+
+
+def test_check_repo_survives_odd_report(monkeypatch):
+    """A DRC report in an unexpected shape is logged and the next board is checked."""
+
+    def run_drc(repo, sha, path, work):  # pylint: disable=unused-argument
+        if path == "a.brd":
+            return {"unconnected_items": [{"items": [{"no": "description"}]}]}
+        return BMP585
+
+    _two_boards(monkeypatch, run_drc)
+    monkeypatch.setattr(pcb_drc, "_get_json", lambda url, **params: [])
+    assert pcb_drc.check_repo("Foo-PCB", "main", SINCE, dry_run=True) == 1
+
+
+def test_main_keeps_going_after_a_failed_repo(monkeypatch):
+    """A repo that fails is logged, the next repo is still checked, and the run fails."""
+    monkeypatch.setattr(
+        pcb_drc, "changed_repos", lambda since: {"Bad-PCB": "main", "Good-PCB": "main"}
+    )
+    checked = []
+
+    def check_repo(repo, branch, since, dry_run):  # pylint: disable=unused-argument
+        checked.append(repo)
+        if repo == "Bad-PCB":
+            raise KeyError("created_at")
+        return 1
+
+    monkeypatch.setattr(pcb_drc, "check_repo", check_repo)
+    assert pcb_drc.main(["--dry-run"]) == 1
+    assert checked == ["Bad-PCB", "Good-PCB"]
+
+
+def test_changed_repos_skips_archived_and_no_issues(monkeypatch):
+    """Archived repos and repos with issues turned off are not checked."""
+
+    def repo(name, archived=False, has_issues=True):
+        return {
+            "name": name,
+            "archived": archived,
+            "has_issues": has_issues,
+            "default_branch": "main",
+        }
+
+    found = {
+        "items": [
+            repo("Foo-PCB"),
+            repo("Old-PCB", archived=True),
+            repo("Quiet-PCB", has_issues=False),
+        ]
+    }
+    monkeypatch.setattr(pcb_drc, "_get_json", lambda url, **params: found)
+    assert pcb_drc.changed_repos(SINCE) == {"Foo-PCB": "main"}
