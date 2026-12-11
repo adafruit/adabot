@@ -99,21 +99,34 @@ def test_drops_open_net_without_dangling_copper():
     assert not pcb_drc.find_open_nets(DOTSTAR)
 
 
-def test_same_net_reported_once():
-    """Two open entries on the same net make one finding, not two."""
+SECOND_GAP = _unconnected(
+    _item("Pad 1 [3.3V] of U1 on F.Cu", 60.0, -60.0),
+    _item("Via [3.3V] on F.Cu - B.Cu", 61.0, -60.0),
+)
+
+
+def test_two_gaps_on_one_net(monkeypatch):
+    """Each gap gets its own row and fingerprint; the title names the net once."""
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
     report = {
-        "unconnected_items": BMP585["unconnected_items"]
-        + [
-            _unconnected(
-                _item("Pad 1 [3.3V] of U1 on F.Cu", 10.0, -10.0),
-                _item("Track [3.3V] on F.Cu, length 1.1040 mm", 12.45, -14.73),
-            )
-        ],
+        "unconnected_items": BMP585["unconnected_items"] + [SECOND_GAP],
         "violations": BMP585["violations"],
     }
     findings = pcb_drc.find_open_nets(report)
-    assert [finding.net for finding in findings] == ["3.3V"]
-    assert len(findings[0].items) == 4
+    assert [finding.net for finding in findings] == ["3.3V", "3.3V"]
+    title, body = pcb_drc.issue_text("Repo-PCB", "board.brd", "6ce79de0", findings)
+    assert title == "Possible open net: 3.3V (board.brd)"
+    assert (
+        "| 3.3V | Pad 1 [3.3V] of U1 on F.Cu at (60.00, 60.00) | "
+        "Via [3.3V] on F.Cu - B.Cu at (61.00, 60.00) |" in body
+    )
+    first, second = (
+        pcb_drc.fingerprint("Repo-PCB", "board.brd", finding) for finding in findings
+    )
+    assert first != second
+    # Fixing the second gap leaves the first gap's fingerprint unchanged.
+    alone = pcb_drc.find_open_nets(BMP585)
+    assert pcb_drc.fingerprint("Repo-PCB", "board.brd", alone[0]) == first
 
 
 def test_drops_empty_report():

@@ -59,7 +59,7 @@ logger = logging.getLogger(__name__)
 
 @dataclasses.dataclass
 class Finding:
-    """The KiCad items on one open net, and the dangling checks that matched it."""
+    """One gap: the two KiCad items DRC could not connect, and the dangling checks."""
 
     net: str
     items: list = dataclasses.field(default_factory=list)
@@ -82,8 +82,7 @@ def find_open_nets(report):
 
     A finding is an ``unconnected_items`` entry on a signal or power net (not ground
     only) where some item on the same net is also flagged ``track_dangling`` or
-    ``via_dangling``. Entries on the same net are merged into one finding, so each
-    net is reported once.
+    ``via_dangling``. Each entry is one gap, so a net with two gaps gives two findings.
     """
     dangling = {}
     for violation in report.get("violations", []):
@@ -92,19 +91,13 @@ def find_open_nets(report):
                 dangling.setdefault(net_of(item["description"]), set()).add(
                     violation["type"]
                 )
-    findings = {}
+    findings = []
     for entry in report.get("unconnected_items", []):
-        nets = {net_of(item["description"]) for item in entry.get("items", [])}
-        if not nets or nets <= GROUND_NETS:
-            continue
-        checks = set().union(*(dangling.get(net, set()) for net in nets))
-        if not checks:
-            continue
-        name = ", ".join(sorted(nets))
-        finding = findings.setdefault(name, Finding(name))
-        finding.items += entry["items"]
-        finding.dangling_checks = sorted(checks.union(finding.dangling_checks))
-    return list(findings.values())
+        items = entry.get("items", [])
+        net = net_of(items[0]["description"]) if items else ""
+        if net and net not in GROUND_NETS and net in dangling:
+            findings.append(Finding(net, items, sorted(dangling[net])))
+    return findings
 
 
 def fingerprint(repo, path, finding):
@@ -335,7 +328,7 @@ def _describe(item, eagle):
 
 def issue_text(repo, path, sha, findings):
     """Return the title and body of the issue for one board's findings."""
-    nets = ", ".join(finding.net for finding in findings)
+    nets = ", ".join(dict.fromkeys(finding.net for finding in findings))
     title = f"Possible open net: {nets} ({pathlib.PurePosixPath(path).name})"
     eagle = is_eagle(path)
     rows = [
