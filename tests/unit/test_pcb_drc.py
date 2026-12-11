@@ -135,7 +135,7 @@ def test_drops_empty_report():
 
 
 def test_fingerprint_is_stable():
-    """The same finding gives the same fingerprint, even with tiny position changes."""
+    """A gap keeps its fingerprint; a moved gap or another board gets a new one."""
 
     def finding(x):
         return pcb_drc.Finding("3.3V", [_item("Track [3.3V]", x, -14.73)])

@@ -204,7 +204,8 @@ Adafruit PCB repos (repos with "PCB" in the name) for open nets. It runs KiCad D
 on each one, importing Eagle ``.brd`` files first, and keeps only unconnected signal
 or power nets where the same net also has a dangling track or via: a track that stops
 short of its pad. Each board with a finding gets one issue in its own repo, tagging
-the reviewers. A finding is never reported twice, even after its issue is closed.
+the reviewers. The same gap is not reported again, even after its issue is closed;
+a gap that moves counts as a new one.
 
 The reviewers are the GitHub users in the ``PCB_DRC_REVIEWERS`` repository variable,
 separated by spaces. When it is not set, they are ladyada and mikeysklar.

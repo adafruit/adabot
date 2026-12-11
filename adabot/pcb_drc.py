@@ -13,8 +13,8 @@ an unconnected signal or power net where the same net also has a dangling track 
 via. That is a track that stops short of the pad it should reach.
 
 Each board with findings gets one issue in its own repo, tagging the reviewers. A
-fingerprint hidden in the issue body keeps the same finding from being reported twice,
-including after the issue is closed.
+fingerprint hidden in the issue body keeps the same gap from being reported again,
+including after the issue is closed. A gap that moves counts as a new gap.
 
 Boards that were published before this check existed are never looked at: only
 pushes inside the time window are read. The window is longer than the time between
@@ -364,7 +364,7 @@ def issue_text(repo, path, sha, findings):
         )
     lines += [
         "",
-        "If this is intended, close this issue. The same finding will not be "
+        "If this is intended, close this issue. The same gap will not be "
         "reported again.",
         "",
         *(
