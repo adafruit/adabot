@@ -161,7 +161,9 @@ def changed_boards(repo, branch, since):
 
     Uses the repo's push events, which carry the push time, so a commit made days
     before it was pushed is still caught. A new repo has no push event for its first
-    push, only a create event; then every board in it counts as new.
+    push, only a create event, and pushes made while a repo was private are not
+    listed once it is public. For a create event or a public event, every board in
+    the repo counts as new.
 
     Returns ``{path: sha}`` with the newest pushed commit for each board file.
     Deleted boards are left out.
@@ -176,10 +178,11 @@ def changed_boards(repo, branch, since):
     boards = {}
     for event in reversed(events):  # oldest first, so the newest push wins
         payload = event.get("payload", {})
-        if event["type"] == "CreateEvent" and (
+        created = event["type"] == "CreateEvent" and (
             payload.get("ref_type") == "repository"
             or (payload.get("ref_type") == "branch" and payload.get("ref") == branch)
-        ):
+        )
+        if created or event["type"] == "PublicEvent":
             boards.update(_boards_in_tree(repo, branch))
         elif (
             event["type"] == "PushEvent"

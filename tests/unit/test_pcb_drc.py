@@ -256,6 +256,21 @@ def test_changed_boards_new_repo(monkeypatch):
     }
 
 
+def test_changed_boards_made_public(monkeypatch):
+    """A repo made public counts every board as new, as private pushes are not listed."""
+    _fake_api(
+        monkeypatch,
+        {
+            f"{REPO}/events": [
+                {"type": "PublicEvent", "created_at": "2026-12-04T00:00:00Z"},
+            ],
+            f"{REPO}/commits/main": {"sha": "e5"},
+            f"{REPO}/git/trees/e5": {"tree": [{"path": "Foo.brd", "type": "blob"}]},
+        },
+    )
+    assert pcb_drc.changed_boards("Foo-PCB", "main", SINCE) == {"Foo.brd": "e5"}
+
+
 def _two_boards(monkeypatch, run_drc):
     """Make check_repo see two changed boards and run ``run_drc`` on each."""
     monkeypatch.setattr(
