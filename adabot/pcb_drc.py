@@ -27,6 +27,7 @@ a token that can open issues on adafruit repos.
 """
 
 import argparse
+import dataclasses
 import datetime
 import hashlib
 import json
@@ -43,15 +44,26 @@ import requests
 
 from adabot import github_requests as gh_reqs
 
-BOARD_EXT = (".brd", ".kicad_pcb")
+BOARD_EXTENSIONS = (".brd", ".kicad_pcb")
 GROUND_NETS = {"GND", "AGND", "DGND", "GNDA", "GNDD", "PGND"}
-DANGLING = ("track_dangling", "via_dangling")
+DANGLING_CHECKS = ("track_dangling", "via_dangling")
 DEFAULT_REVIEWERS = "ladyada mikeysklar"
+DEFAULT_HOURS = 48
 MARKER = "adabot-pcb-drc"
 RAW_URL = "https://raw.githubusercontent.com/adafruit/{repo}/{sha}/{path}"
-TIMEOUT = 60
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+DOWNLOAD_TIMEOUT = 60
 
 logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass
+class Finding:
+    """The KiCad items on one open net, and the dangling checks that matched it."""
+
+    net: str
+    items: list = dataclasses.field(default_factory=list)
+    dangling_checks: list = dataclasses.field(default_factory=list)
 
 
 def net_of(description):
@@ -60,18 +72,22 @@ def net_of(description):
     return match.group(1) if match else ""
 
 
+def is_eagle(path):
+    """Return True if ``path`` is an Eagle board file."""
+    return path.lower().endswith(".brd")
+
+
 def find_open_nets(report):
     """Return the findings worth reporting from one KiCad DRC JSON report.
 
     A finding is an ``unconnected_items`` entry on a signal or power net (not ground
     only) where some item on the same net is also flagged ``track_dangling`` or
-    ``via_dangling``. Each finding is a dict with ``net`` and ``items`` (the KiCad
-    item dicts) and ``also`` (the dangling checks that matched). Entries on the same
-    net are merged into one finding, so each net is reported once.
+    ``via_dangling``. Entries on the same net are merged into one finding, so each
+    net is reported once.
     """
     dangling = {}
     for violation in report.get("violations", []):
-        if violation.get("type") in DANGLING:
+        if violation.get("type") in DANGLING_CHECKS:
             for item in violation.get("items", []):
                 dangling.setdefault(net_of(item["description"]), set()).add(
                     violation["type"]
@@ -81,13 +97,13 @@ def find_open_nets(report):
         nets = {net_of(item["description"]) for item in entry.get("items", [])}
         if not nets or nets <= GROUND_NETS:
             continue
-        also = set().union(*(dangling.get(net, set()) for net in nets))
-        if not also:
+        checks = set().union(*(dangling.get(net, set()) for net in nets))
+        if not checks:
             continue
         name = ", ".join(sorted(nets))
-        finding = findings.setdefault(name, {"net": name, "items": [], "also": []})
-        finding["items"] += entry["items"]
-        finding["also"] = sorted(also.union(finding["also"]))
+        finding = findings.setdefault(name, Finding(name))
+        finding.items += entry["items"]
+        finding.dangling_checks = sorted(checks.union(finding.dangling_checks))
     return list(findings.values())
 
 
@@ -98,13 +114,19 @@ def fingerprint(repo, path, finding):
     a net that was reported before still gets its own issue.
     """
     places = sorted(
-        f"{item['pos']['x']:.1f},{item['pos']['y']:.1f}" for item in finding["items"]
+        f"{item['pos']['x']:.1f},{item['pos']['y']:.1f}" for item in finding.items
     )
-    key = "|".join([repo, path, finding["net"], *places])
+    key = "|".join([repo, path, finding.net, *places])
     return hashlib.sha1(key.encode()).hexdigest()[:12]
 
 
+def _repo_api(repo, endpoint=""):
+    """Return the GitHub API path for an adafruit repo, or for one of its endpoints."""
+    return f"/repos/adafruit/{repo}{endpoint}"
+
+
 def _get_json(url, **params):
+    """Return the JSON of a GitHub API GET, or None after logging a failure."""
     response = gh_reqs.get(url, params=params)
     if not response.ok:
         logger.error("GET %s failed: %s", url, response.status_code)
@@ -113,11 +135,11 @@ def _get_json(url, **params):
 
 
 def changed_repos(since):
-    """Public adafruit repos with PCB in the name that were pushed since ``since``.
+    """Return the public adafruit PCB repos pushed since ``since``.
 
-    Returns ``{name: default_branch}``.
+    The result maps each repo name to its default branch. Archived repos are left out.
     """
-    query = f"org:adafruit PCB in:name is:public pushed:>={since:%Y-%m-%dT%H:%M:%SZ}"
+    query = f"org:adafruit PCB in:name is:public pushed:>={since:{TIME_FORMAT}}"
     repos, page = {}, 1
     while True:
         result = _get_json("/search/repositories", q=query, per_page=100, page=page)
@@ -133,50 +155,62 @@ def changed_repos(since):
 
 
 def _boards_in_tree(repo, branch):
-    """All board files on ``branch`` and the commit they were read at."""
-    commit = _get_json(f"/repos/adafruit/{repo}/commits/{branch}")
+    """Return every board file on ``branch``, mapped to the commit it was read at."""
+    commit = _get_json(_repo_api(repo, f"/commits/{branch}"))
     if not commit:
         return {}
-    tree = _get_json(f"/repos/adafruit/{repo}/git/trees/{commit['sha']}", recursive=1)
+    tree = _get_json(_repo_api(repo, f"/git/trees/{commit['sha']}"), recursive=1)
     return {
         entry["path"]: commit["sha"]
         for entry in (tree or {}).get("tree", [])
-        if entry["type"] == "blob" and entry["path"].lower().endswith(BOARD_EXT)
+        if entry["type"] == "blob" and entry["path"].lower().endswith(BOARD_EXTENSIONS)
     }
 
 
 def _boards_in_push(repo, before, head):
-    """Board files a push added, changed or removed (removed map to None)."""
-    diff = _get_json(f"/repos/adafruit/{repo}/compare/{before}...{head}")
-    boards = {}
-    for changed in (diff or {}).get("files", []):
-        path = changed["filename"]
-        if path.lower().endswith(BOARD_EXT):
-            boards[path] = None if changed["status"] == "removed" else head
-    return boards
+    """Return the board files a push added or changed, and the ones it removed.
+
+    The added or changed files are mapped to ``head``; the removed ones are a set.
+    """
+    diff = _get_json(_repo_api(repo, f"/compare/{before}...{head}"))
+    changed, removed = {}, set()
+    for file in (diff or {}).get("files", []):
+        path = file["filename"]
+        if not path.lower().endswith(BOARD_EXTENSIONS):
+            continue
+        if file["status"] == "removed":
+            removed.add(path)
+        else:
+            changed[path] = head
+    return changed, removed
+
+
+def _recent_events(repo, since):
+    """Return the events of ``repo`` since ``since``, oldest first."""
+    stamp = f"{since:{TIME_FORMAT}}"
+    events = []
+    for page in (1, 2, 3):  # the API keeps at most 300 events
+        batch = _get_json(_repo_api(repo, "/events"), per_page=100, page=page)
+        events += [event for event in batch or [] if event["created_at"] >= stamp]
+        if not batch or len(batch) < 100 or batch[-1]["created_at"] < stamp:
+            break
+    return list(reversed(events))
 
 
 def changed_boards(repo, branch, since):
-    """Board files added or changed on ``branch`` of ``repo`` by pushes since ``since``.
+    """Return the board files added or changed on ``branch`` by pushes since ``since``.
 
-    Uses the repo's push events, which carry the push time, so a commit made days
+    This uses the repo's push events, which carry the push time, so a commit made days
     before it was pushed is still caught. A new repo has no push event for its first
     push, only a create event, and pushes made while a repo was private are not
     listed once it is public. For a create event or a public event, every board in
     the repo counts as new.
 
-    Returns ``{path: sha}`` with the newest pushed commit for each board file.
-    Deleted boards are left out.
+    The result maps each board path to the newest pushed commit that has it. Deleted
+    boards are left out.
     """
-    stamp = f"{since:%Y-%m-%dT%H:%M:%SZ}"
-    events = []
-    for page in (1, 2, 3):  # the API keeps at most 300 events
-        batch = _get_json(f"/repos/adafruit/{repo}/events", per_page=100, page=page)
-        events += [e for e in batch or [] if e["created_at"] >= stamp]
-        if not batch or len(batch) < 100 or batch[-1]["created_at"] < stamp:
-            break
     boards = {}
-    for event in reversed(events):  # oldest first, so the newest push wins
+    for event in _recent_events(repo, since):
         payload = event.get("payload", {})
         created = event["type"] == "CreateEvent" and (
             payload.get("ref_type") == "repository"
@@ -194,17 +228,21 @@ def changed_boards(repo, branch, since):
             if not before or set(before) == {"0"}:
                 boards.update(_boards_in_tree(repo, branch))
             else:
-                boards.update(_boards_in_push(repo, before, head))
-    return {path: sha for path, sha in boards.items() if sha}
+                changed, removed = _boards_in_push(repo, before, head)
+                boards.update(changed)
+                for path in removed:
+                    boards.pop(path, None)
+    return boards
 
 
-def _download(repo, sha, path, dest):
+def _download(repo, sha, path, destination):
+    """Save one file of ``repo`` at ``sha`` to ``destination``; return True on success."""
     url = RAW_URL.format(repo=repo, sha=sha, path=urllib.parse.quote(path))
-    response = requests.get(url, timeout=TIMEOUT)
+    response = requests.get(url, timeout=DOWNLOAD_TIMEOUT)
     if not response.ok:
         return False
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(response.content)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(response.content)
     return True
 
 
@@ -214,17 +252,16 @@ def run_drc(repo, sha, path, work):
     Returns the DRC report as a dict, or None with a logged reason if the board
     could not be checked.
     """
-    src = work / "src" / path
-    if not _download(repo, sha, path, src):
+    source = work / "source" / path
+    if not _download(repo, sha, path, source):
         logger.error("%s: could not download %s", repo, path)
         return None
-    head = src.read_bytes()[:200]
-    if path.lower().endswith(".brd"):
-        if not head.lstrip().startswith(b"<?xml"):
+    if is_eagle(path):
+        if not source.read_bytes()[:200].lstrip().startswith(b"<?xml"):
             logger.warning("%s: %s is not an Eagle XML board", repo, path)
             return None
-        pcb = work / "kicad" / (pathlib.Path(path).stem + ".kicad_pcb")
-        pcb.parent.mkdir(parents=True, exist_ok=True)
+        board = work / "kicad" / (pathlib.Path(path).stem + ".kicad_pcb")
+        board.parent.mkdir(parents=True, exist_ok=True)
         result = subprocess.run(
             [
                 "kicad-cli",
@@ -232,33 +269,33 @@ def run_drc(repo, sha, path, work):
                 "import",
                 "--format",
                 "eagle",
-                str(src),
+                str(source),
                 "-o",
-                str(pcb),
+                str(board),
             ],
             capture_output=True,
             text=True,
             timeout=300,
             check=False,
         )
-        if result.returncode or not pcb.exists():
+        if result.returncode or not board.exists():
             logger.error(
                 "%s: import of %s failed: %s", repo, path, result.stderr[-200:]
             )
             return None
-        # Eagle layers with no KiCad match land on UNDEFINED, which kicad-cli then
-        # refuses to load. So far they have only held graphics.
-        text = pcb.read_text(errors="replace")
+        # Eagle layers with no KiCad match land on UNDEFINED, which kicad-cli refuses
+        # to load, so they are moved to a comments layer.
+        text = board.read_text(errors="replace")
         if '(layer "UNDEFINED")' in text:
-            pcb.write_text(text.replace('(layer "UNDEFINED")', '(layer "Cmts.User")'))
+            board.write_text(text.replace('(layer "UNDEFINED")', '(layer "Cmts.User")'))
     else:
-        pcb = src
+        board = source
         # The project and custom rules files carry the board's DRC settings.
         stem = path[: -len(".kicad_pcb")]
-        for ext in (".kicad_pro", ".kicad_dru"):
-            _download(repo, sha, stem + ext, work / "src" / (stem + ext))
+        for extension in (".kicad_pro", ".kicad_dru"):
+            _download(repo, sha, stem + extension, work / "source" / (stem + extension))
 
-    out = work / "drc.json"
+    report_file = work / "drc.json"
     subprocess.run(
         [
             "kicad-cli",
@@ -270,22 +307,22 @@ def run_drc(repo, sha, path, work):
             "--format",
             "json",
             "-o",
-            str(out),
-            str(pcb),
+            str(report_file),
+            str(board),
         ],
         capture_output=True,
         text=True,
         timeout=900,
         check=False,
     )
-    if not out.exists():
+    if not report_file.exists():
         logger.error("%s: DRC of %s produced no report", repo, path)
         return None
-    return json.loads(out.read_text())
+    return json.loads(report_file.read_text())
 
 
 def _describe(item, eagle):
-    """Short item text with its location, in Eagle coordinates for Eagle boards.
+    """Return the item's text and location, in Eagle coordinates for Eagle boards.
 
     The Eagle import keeps x and flips y, so Eagle (x, y) is KiCad (x, -y).
     """
@@ -297,14 +334,15 @@ def _describe(item, eagle):
 
 
 def issue_text(repo, path, sha, findings):
-    """Title and body of the issue for one board's findings."""
-    nets = ", ".join(f["net"] for f in findings)
+    """Return the title and body of the issue for one board's findings."""
+    nets = ", ".join(finding.net for finding in findings)
     title = f"Possible open net: {nets} ({pathlib.PurePosixPath(path).name})"
-    eagle = path.lower().endswith(".brd")
+    eagle = is_eagle(path)
     rows = [
-        f"| {f['net']} | {_describe(f['items'][0], eagle)} | "
-        f"{_describe(f['items'][-1], eagle)} | unconnected_items, {', '.join(f['also'])} |"
-        for f in findings
+        f"| {finding.net} | {_describe(finding.items[0], eagle)} | "
+        f"{_describe(finding.items[-1], eagle)} | "
+        f"unconnected_items, {', '.join(finding.dangling_checks)} |"
+        for finding in findings
     ]
     units = "Eagle" if eagle else "KiCad"
     reviewers = os.environ.get("PCB_DRC_REVIEWERS") or DEFAULT_REVIEWERS
@@ -331,7 +369,10 @@ def issue_text(repo, path, sha, findings):
         "If this is intended, close this issue. The same finding will not be "
         "reported again.",
         "",
-        *(f"<!-- {MARKER}: {fingerprint(repo, path, f)} -->" for f in findings),
+        *(
+            f"<!-- {MARKER}: {fingerprint(repo, path, finding)} -->"
+            for finding in findings
+        ),
     ]
     return title, "\n".join(lines)
 
@@ -345,7 +386,7 @@ def reported_fingerprints(repo):
     seen, page = set(), 1
     while True:
         issues = _get_json(
-            f"/repos/adafruit/{repo}/issues", state="all", per_page=100, page=page
+            _repo_api(repo, "/issues"), state="all", per_page=100, page=page
         )
         if issues is None:
             return None
@@ -367,8 +408,8 @@ def _check_board(repo, sha, path):
     """
     logger.info("%s: checking %s at %s", repo, path, sha[:7])
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            report = run_drc(repo, sha, path, pathlib.Path(tmp))
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            report = run_drc(repo, sha, path, pathlib.Path(temporary_directory))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         logger.error("%s: could not check %s: %s", repo, path, error)
         return []
@@ -394,7 +435,11 @@ def check_repo(repo, branch, since, dry_run):
             if seen is None:
                 logger.error("%s: could not read existing issues, not reporting", repo)
                 return opened
-        findings = [f for f in findings if fingerprint(repo, path, f) not in seen]
+        findings = [
+            finding
+            for finding in findings
+            if fingerprint(repo, path, finding) not in seen
+        ]
         if not findings:
             logger.info("%s: %s findings already reported", repo, path)
             continue
@@ -404,7 +449,7 @@ def check_repo(repo, branch, since, dry_run):
             opened += 1
             continue
         response = gh_reqs.post(
-            f"/repos/adafruit/{repo}/issues", json={"title": title, "body": body}
+            _repo_api(repo, "/issues"), json={"title": title, "body": body}
         )
         if response.ok:
             logger.info("%s: opened %s", repo, response.json().get("html_url"))
@@ -415,7 +460,7 @@ def check_repo(repo, branch, since, dry_run):
 
 
 class _ErrorCount(logging.Handler):
-    """The count of messages logged at error level or above during a run."""
+    """The logging handler that counts messages at error level or above."""
 
     def __init__(self):
         super().__init__(logging.ERROR)
@@ -426,13 +471,13 @@ class _ErrorCount(logging.Handler):
 
 
 def main(argv=None):
-    """Command line entry point."""
+    """Run the check from the command line and return the exit status."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument(
         "--since",
         type=float,
-        default=48,
-        help="look back this many hours of pushes (default 48)",
+        default=DEFAULT_HOURS,
+        help=f"look back this many hours of pushes (default {DEFAULT_HOURS})",
     )
     parser.add_argument("--repo", help="check only this repo, e.g. Adafruit-Foo-PCB")
     parser.add_argument(
@@ -447,10 +492,10 @@ def main(argv=None):
         hours=args.since
     )
     if args.repo:
-        info = _get_json(f"/repos/adafruit/{args.repo}")
-        if not info:
+        repo_info = _get_json(_repo_api(args.repo))
+        if not repo_info:
             return 1
-        repos = {args.repo: info["default_branch"]}
+        repos = {args.repo: repo_info["default_branch"]}
     else:
         repos = changed_repos(since)
     logger.info(

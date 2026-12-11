@@ -83,15 +83,15 @@ def test_net_of():
 def test_keeps_track_that_stops_short():
     """An open signal net with a dangling track is kept; the ground-only one is not."""
     findings = pcb_drc.find_open_nets(BMP585)
-    assert [f["net"] for f in findings] == ["3.3V"]
-    assert findings[0]["also"] == ["track_dangling"]
+    assert [finding.net for finding in findings] == ["3.3V"]
+    assert findings[0].dangling_checks == ["track_dangling"]
 
 
 def test_keeps_dangling_via():
     """An open signal net with a dangling via on the same net is kept."""
     findings = pcb_drc.find_open_nets(TOUCH_DECK)
-    assert [f["net"] for f in findings] == ["BUTTON_43"]
-    assert findings[0]["also"] == ["via_dangling"]
+    assert [finding.net for finding in findings] == ["BUTTON_43"]
+    assert findings[0].dangling_checks == ["via_dangling"]
 
 
 def test_drops_open_net_without_dangling_copper():
@@ -112,8 +112,8 @@ def test_same_net_reported_once():
         "violations": BMP585["violations"],
     }
     findings = pcb_drc.find_open_nets(report)
-    assert [f["net"] for f in findings] == ["3.3V"]
-    assert len(findings[0]["items"]) == 4
+    assert [finding.net for finding in findings] == ["3.3V"]
+    assert len(findings[0].items) == 4
 
 
 def test_drops_empty_report():
@@ -125,7 +125,7 @@ def test_fingerprint_is_stable():
     """The same finding gives the same fingerprint, even with tiny position changes."""
 
     def finding(x):
-        return {"net": "3.3V", "items": [_item("Track [3.3V]", x, -14.73)]}
+        return pcb_drc.Finding("3.3V", [_item("Track [3.3V]", x, -14.73)])
 
     first = pcb_drc.fingerprint("Repo-PCB", "board.brd", finding(15.75))
     assert len(first) == 12

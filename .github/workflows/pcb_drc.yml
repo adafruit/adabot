@@ -6,14 +6,12 @@ name: PCB DRC
 
 on:
   schedule:
-    # Daily. The check looks back 48 hours because GitHub can list a push event
-    # hours late; findings already reported are skipped.
     - cron: "17 9 * * *"
   workflow_dispatch:
     inputs:
       since:
-        description: "Look back this many hours"
-        default: "48"
+        description: "Look back this many hours (blank for the daily window)"
+        default: ""
       repo:
         description: "Check only this repo (optional)"
         default: ""
@@ -53,9 +51,9 @@ jobs:
       env:
         ADABOT_GITHUB_USER: ${{ secrets.ADABOT_GITHUB_USER }}
         ADABOT_GITHUB_ACCESS_TOKEN: ${{ secrets.ADABOT_GITHUB_ACCESS_TOKEN }}
-        SINCE: ${{ inputs.since || '48' }}
+        SINCE: ${{ inputs.since }}
         REPO: ${{ inputs.repo }}
         DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
         PCB_DRC_REVIEWERS: ${{ vars.PCB_DRC_REVIEWERS }}
       run: |
-        python3 -u -m adabot.pcb_drc --since "$SINCE" ${REPO:+--repo "$REPO"} $DRY_RUN
+        python3 -u -m adabot.pcb_drc ${SINCE:+--since "$SINCE"} ${REPO:+--repo "$REPO"} $DRY_RUN
