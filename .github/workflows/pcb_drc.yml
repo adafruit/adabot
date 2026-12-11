@@ -22,11 +22,20 @@ on:
         type: boolean
         default: true
 
+# Issues are opened with the adabot token; GITHUB_TOKEN only needs to check out.
+permissions:
+  contents: read
+
+# Two runs at once could both open the same issue.
+concurrency:
+  group: pcb-drc
+
 jobs:
   pcb-drc:
     # Forks have no token, and scheduled runs would otherwise run on every fork.
     if: startswith(github.repository, 'adafruit/')
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     container:
       image: kicad/kicad:10.0.7
       options: --user root
