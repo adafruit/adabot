@@ -132,6 +132,7 @@ def test_fingerprint_is_stable():
 def test_issue_text(monkeypatch):
     """The issue tags the reviewers, uses Eagle coordinates and hides the fingerprint."""
     monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    monkeypatch.delenv("PCB_DRC_REVIEWERS", raising=False)
     findings = pcb_drc.find_open_nets(BMP585)
     title, body = pcb_drc.issue_text(
         "Repo-PCB", "board rev B.brd", "6ce79de0", findings
@@ -142,6 +143,15 @@ def test_issue_text(monkeypatch):
     assert "length" not in body
     assert "Locations are Eagle coordinates in mm." in body
     assert pcb_drc.fingerprint("Repo-PCB", "board rev B.brd", "3.3V") in body
+
+
+def test_issue_text_reviewers_from_environment(monkeypatch):
+    """PCB_DRC_REVIEWERS replaces the default reviewers."""
+    monkeypatch.setenv("PCB_DRC_REVIEWERS", "alice  bob")
+    findings = pcb_drc.find_open_nets(BMP585)
+    _, body = pcb_drc.issue_text("Repo-PCB", "board.brd", "6ce79de0", findings)
+    assert body.startswith("@alice @bob ")
+    assert "ladyada" not in body
 
 
 def test_issue_text_kicad_board(monkeypatch):

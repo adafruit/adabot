@@ -56,5 +56,6 @@ jobs:
         SINCE: ${{ inputs.since || '48' }}
         REPO: ${{ inputs.repo }}
         DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        PCB_DRC_REVIEWERS: ${{ vars.PCB_DRC_REVIEWERS }}
       run: |
         python3 -u -m adabot.pcb_drc --since "$SINCE" ${REPO:+--repo "$REPO"} $DRY_RUN

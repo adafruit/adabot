@@ -46,7 +46,7 @@ from adabot import github_requests as gh_reqs
 BOARD_EXT = (".brd", ".kicad_pcb")
 GROUND_NETS = {"GND", "AGND", "DGND", "GNDA", "GNDD", "PGND"}
 DANGLING = ("track_dangling", "via_dangling")
-REVIEWERS = ("ladyada", "mikeysklar")
+DEFAULT_REVIEWERS = "ladyada mikeysklar"
 MARKER = "adabot-pcb-drc"
 RAW_URL = "https://raw.githubusercontent.com/adafruit/{repo}/{sha}/{path}"
 TIMEOUT = 60
@@ -296,7 +296,8 @@ def issue_text(repo, path, sha, findings):
         for f in findings
     ]
     units = "Eagle" if eagle else "KiCad"
-    mentions = " ".join(f"@{name}" for name in REVIEWERS)
+    reviewers = os.environ.get("PCB_DRC_REVIEWERS") or DEFAULT_REVIEWERS
+    mentions = " ".join(f"@{name}" for name in reviewers.split())
     lines = [
         f"{mentions} adabot's KiCad DRC check found a track that may not reach its "
         "pad. Please review.",
