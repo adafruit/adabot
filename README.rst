@@ -207,12 +207,14 @@ short of its pad. Each board with a finding gets one issue in its own repo, tagg
 the reviewers. The same gap is not reported again, even after its issue is closed;
 a gap that moves counts as a new one.
 
-The reviewers are the GitHub users in the ``PCB_DRC_REVIEWERS`` repository variable,
+The reviewers are the GitHub users in the ``PCB_DRC_REVIEWERS`` environment variable,
 separated by spaces. When it is not set, they are ladyada and mikeysklar.
 
-The ``PCB DRC`` workflow runs it daily in the ``kicad/kicad`` container, looking back
-48 hours of pushes. Run it from the Actions tab to check a longer window or one repo;
-manual runs default to a dry run that prints the issues instead of opening them.
+The ``pcb_drc_cron.yml`` workflow in the circuitpython repo runs it daily in the
+``kicad/kicad`` container, looking back 48 hours of pushes. The reviewers are set by
+that repo's ``PCB_DRC_REVIEWERS`` variable. Run it from the Actions tab there to check
+a longer window or one repo; manual runs default to a dry run that prints the issues
+instead of opening them.
 
 To run it locally you need ``kicad-cli`` from KiCad 10 on your PATH, and
 ``ADABOT_GITHUB_ACCESS_TOKEN`` set as for the other adabot scripts:
