@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 black==26.10.1
-circuitpython-build-tools
+circuitpython-build-tools>=1.22.2
 packaging==22.0
 pylint==4.0.9
 pytest
